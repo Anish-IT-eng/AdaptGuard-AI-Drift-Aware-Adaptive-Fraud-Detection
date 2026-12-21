@@ -1,22 +1,51 @@
-pandas==2.2.2
-numpy==1.26.4
-scikit-learn==1.5.1
-xgboost==2.0.3
-river==0.21.2
-shap==0.45.1
-mlflow==2.14.3
-fastapi==0.111.1
-uvicorn==0.30.3
-streamlit==1.36.0
-psycopg2-binary==2.9.9
-sqlalchemy==2.0.31
-pydantic==2.8.2
-matplotlib==3.9.1
+# AdaptGuard AI — Dependencies
+# Verified on Python 3.13.5, Windows 11 (No Docker)
+# Run: pip install -r requirements.txt
+
+# Core data & config
+pandas>=2.2.3
+numpy>=2.1.3
+scipy>=1.15.3
+pyarrow>=19.0.0
+pyyaml>=6.0
+
+# Machine learning
+scikit-learn>=1.6.1
+xgboost>=3.1.3
+joblib>=1.4.2
+
+# Online learning & drift detection (river)
+# If not installed: pip install river
+river>=0.21.0
+
+# Visualization
+matplotlib==3.10.0
 seaborn==0.13.2
-scipy==1.13.1
-plotly==5.22.0
-joblib==1.4.2
-pyarrow==16.1.0
-python-dotenv==1.0.1
+plotly==5.24.1
+
+# Dashboard (v3 phase)
+streamlit==1.45.1
+
+# API backend (v3 phase)
+# If not installed: pip install fastapi uvicorn
+fastapi>=0.111.0
+uvicorn>=0.30.0
+pydantic>=2.8.0
+
+# Experiment tracking (v3 phase)
+# If not installed: pip install mlflow
+mlflow>=2.14.0
+
+# Explainability (optional — not required by core pipeline or tests)
+# shap>=0.45.0
+
+# Database (v3 phase — optional)
+# psycopg2-binary>=2.9.9
+# sqlalchemy>=2.0.31
+
+# Utilities
+python-dotenv>=1.0.0
 requests==2.32.3
-pytest==8.2.2
+
+# Testing
+pytest>=8.3.4

@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.Python
+
+# Testing & linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Jupyter Notebooks checkpoints
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project-specific
+data/raw/
+data/processed/
+data/generated/
+models/
+results/
+mlruns/
+mlruns.db
+*.db
+logs/*.log
+
+# NOT ignored (keep these)
+!data/README.md
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!logs/.gitkeep
+!results/.gitkeep
+!models/.gitkeep

@@ -200,24 +200,20 @@ class RollingMetrics:
     """
 
     def __init__(self, window_size: int = 1000):
+        from collections import deque
         self.window_size = window_size
-        self._y_true_buffer: list = []
-        self._y_pred_buffer: list = []
-        self._y_proba_buffer: list = []
-        self.history: list[dict]  = []
+        self._y_true_buffer:  deque = deque(maxlen=window_size)
+        self._y_pred_buffer:  deque = deque(maxlen=window_size)
+        self._y_proba_buffer: deque = deque(maxlen=window_size)
+        self.history: list[dict]    = []
         self.n_total = 0
 
     def update(self, y_true: int, y_pred: int, y_proba: float, timestamp=None) -> None:
+        # deque auto-trims to maxlen — O(1) append, no pop(0) needed
         self._y_true_buffer.append(y_true)
         self._y_pred_buffer.append(y_pred)
         self._y_proba_buffer.append(y_proba)
         self.n_total += 1
-
-        # Trim to window
-        if len(self._y_true_buffer) > self.window_size:
-            self._y_true_buffer.pop(0)
-            self._y_pred_buffer.pop(0)
-            self._y_proba_buffer.pop(0)
 
         # Compute metrics every 100 updates
         if self.n_total % 100 == 0 and self.n_total >= 200:

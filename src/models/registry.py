@@ -13,10 +13,11 @@ Every model in the registry has:
 - status (production | candidate | archived | rolled_back)
 """
 
+import os
 import joblib
 import json
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Any
 
@@ -61,7 +62,15 @@ class ModelRegistry:
     - Persist registry index as JSON
     """
 
-    def __init__(self, models_dir: str = "models"):
+    def __init__(self, models_dir: str = "models", lifecycle_callback: Optional[Any] = None):
+        """
+        Args:
+            models_dir:          Directory for model files and index.
+            lifecycle_callback:  Optional callable(state, model_version, candidate_version, reason, metadata).
+                                 Called on every lifecycle transition (register/promote/reject/rollback).
+                                 If None, no lifecycle events are emitted from the registry.
+                                 This keeps the registry standalone with no import-time coupling.
+        """
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
 
@@ -71,6 +80,16 @@ class ModelRegistry:
         self._version_counter = 0
         self._rejected_count  = 0   # Candidates rejected before reaching production
         self._rollback_count  = 0   # Promoted models that were later rolled back
+
+        # In-memory cache of live models (avoids repeated joblib.load() per tx)
+        self._model_cache: dict[int, Any] = {}
+        self._cached_prod_version: Optional[int] = None
+        self._cached_prod_model: Any = None
+
+        # Optional structured lifecycle event callback.
+        # Signature: callback(state, model_version, candidate_version, reason, metadata)
+        # Populated by AdaptiveController to wire registry → LifecycleEventLog.
+        self._lifecycle_callback: Optional[Any] = lifecycle_callback
 
         self._load_index()
 
@@ -117,7 +136,7 @@ class ModelRegistry:
             version         = v,
             name            = name,
             status          = status,
-            created_at      = datetime.utcnow().isoformat(),
+            created_at      = datetime.now(timezone.utc).isoformat(),
             train_start     = train_start,
             train_end       = train_end,
             feature_version = feature_version,
@@ -127,9 +146,12 @@ class ModelRegistry:
             model_path      = model_path,
         )
         self._records[v] = record
+        self._model_cache[v] = model
 
         if status == "production":
             self._production_version = v
+            self._cached_prod_version = v
+            self._cached_prod_model = model
 
         self._save_index()
         log.info(
@@ -138,6 +160,7 @@ class ModelRegistry:
             if isinstance(metrics.get("pr_auc"), float)
             else f"Model registered: v{v} | name={name} | status={status}"
         )
+        self._emit("REGISTER", model_version=v, reason=f"Registered {name} as {status}")
         return v
 
     # ------------------------------------------------------------------
@@ -163,15 +186,27 @@ class ModelRegistry:
         if self._production_version and self._production_version in self._records:
             old = self._records[self._production_version]
             old.status      = "archived"
-            old.archived_at = datetime.utcnow().isoformat()
+            old.archived_at = datetime.now(timezone.utc).isoformat()
             log.info(f"Previous production v{self._production_version} → archived")
 
         record.status      = "production"
-        record.promoted_at = datetime.utcnow().isoformat()
+        record.promoted_at = datetime.now(timezone.utc).isoformat()
         self._production_version = candidate_version
+        if candidate_version in self._model_cache:
+            self._cached_prod_version = candidate_version
+            self._cached_prod_model = self._model_cache[candidate_version]
+        else:
+            self._cached_prod_version = None
+            self._cached_prod_model = None
 
         self._save_index()
         log.info(f"✅ Promoted v{candidate_version} to PRODUCTION")
+        self._emit(
+            "PROMOTE",
+            model_version     = candidate_version,
+            candidate_version = candidate_version,
+            reason            = f"Promoted to production",
+        )
 
     # ------------------------------------------------------------------
     # Rejection (candidate never reached production)
@@ -187,7 +222,7 @@ class ModelRegistry:
 
         record = self._records[candidate_version]
         record.status          = "archived"
-        record.archived_at     = datetime.utcnow().isoformat()
+        record.archived_at     = datetime.now(timezone.utc).isoformat()
         record.rollback_reason = f"REJECTED: {reason}"
 
         self._rejected_count += 1
@@ -196,6 +231,12 @@ class ModelRegistry:
             f"❌ Candidate v{candidate_version} REJECTED (never deployed). "
             f"Reason: {reason}. "
             f"Current production remains v{self._production_version}."
+        )
+        self._emit(
+            "REJECT",
+            model_version     = self._production_version,
+            candidate_version = candidate_version,
+            reason            = reason,
         )
 
     # ------------------------------------------------------------------
@@ -219,7 +260,7 @@ class ModelRegistry:
         current = self._records[self._production_version]
         current.status          = "rolled_back"
         current.rollback_reason = reason
-        current.archived_at     = datetime.utcnow().isoformat()
+        current.archived_at     = datetime.now(timezone.utc).isoformat()
         log.warning(
             f"⏮ ROLLBACK triggered for v{self._production_version}. "
             f"Reason: {reason}"
@@ -239,12 +280,24 @@ class ModelRegistry:
         # Restore previous model to production
         restored = self._records[previous_production]
         restored.status      = "production"
-        restored.promoted_at = datetime.utcnow().isoformat()
+        restored.promoted_at = datetime.now(timezone.utc).isoformat()
         self._production_version = previous_production
+        if previous_production in self._model_cache:
+            self._cached_prod_version = previous_production
+            self._cached_prod_model = self._model_cache[previous_production]
+        else:
+            self._cached_prod_version = None
+            self._cached_prod_model = None
 
         self._rollback_count += 1
         self._save_index()
         log.info(f"⏮ Restored v{previous_production} to PRODUCTION after rollback.")
+        self._emit(
+            "ROLLBACK",
+            model_version = previous_production,
+            reason        = reason,
+            metadata      = {"rolled_back_version": self._records.get(self._production_version, {})},
+        )
         return previous_production
 
     # ------------------------------------------------------------------
@@ -252,11 +305,22 @@ class ModelRegistry:
     # ------------------------------------------------------------------
 
     def get_production_model(self) -> tuple[Any, ModelRecord]:
-        """Load and return the current production model + its record."""
+        """Return the current production model + its record (using in-memory cache)."""
         if self._production_version is None:
             raise RuntimeError("No production model registered.")
         record = self._records[self._production_version]
-        model  = joblib.load(record.model_path)
+        if (
+            self._cached_prod_version == self._production_version
+            and self._cached_prod_model is not None
+        ):
+            return self._cached_prod_model, record
+        if self._production_version in self._model_cache:
+            model = self._model_cache[self._production_version]
+        else:
+            model = joblib.load(record.model_path)
+            self._model_cache[self._production_version] = model
+        self._cached_prod_version = self._production_version
+        self._cached_prod_model = model
         return model, record
 
     def get_record(self, version: int) -> ModelRecord:
@@ -283,6 +347,42 @@ class ModelRegistry:
     def rollback_count(self) -> int:
         return self._rollback_count
 
+    def set_lifecycle_callback(
+        self,
+        callback: Any,
+    ) -> None:
+        """
+        Wire a lifecycle event callback into the registry at runtime.
+
+        The controller calls this during initialization to connect the registry
+        to the lifecycle event log without creating a circular import.
+
+        Callback signature:
+            callback(state, model_version, candidate_version, reason, metadata)
+        """
+        self._lifecycle_callback = callback
+
+    def _emit(
+        self,
+        state:             str,
+        model_version:     Optional[int] = None,
+        candidate_version: Optional[int] = None,
+        reason:            str = "",
+        metadata:          Optional[dict] = None,
+    ) -> None:
+        """Invoke the lifecycle callback if wired up. Silently skips if not set."""
+        if self._lifecycle_callback is not None:
+            try:
+                self._lifecycle_callback(
+                    state             = state,
+                    model_version     = model_version,
+                    candidate_version = candidate_version,
+                    reason            = reason,
+                    metadata          = metadata or {},
+                )
+            except Exception as exc:
+                log.warning(f"[Registry] Lifecycle callback failed: {exc}")
+
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
@@ -295,8 +395,10 @@ class ModelRegistry:
             "rollback_count":       self._rollback_count,
             "records": {str(k): v.to_dict() for k, v in self._records.items()},
         }
-        with open(self.index_path, "w") as f:
+        tmp_path = self.index_path.with_suffix(".tmp")
+        with open(tmp_path, "w") as f:
             json.dump(index, f, indent=2)
+        os.replace(tmp_path, self.index_path)
 
     def _load_index(self) -> None:
         if not self.index_path.exists():

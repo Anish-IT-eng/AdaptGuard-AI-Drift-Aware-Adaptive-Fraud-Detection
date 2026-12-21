@@ -201,48 +201,56 @@ def add_velocity_features(
     - VELOCITY_NB_TX_{W}min:     # of transactions in last W min (excluding current)
     - VELOCITY_SUM_AMOUNT_{W}min: total amount in last W min
 
-    These use strictly historical information (before current TX_DATETIME).
+    Uses strictly historical information (before current TX_DATETIME).
+    Vectorized: O(n log n) via np.searchsorted + prefix sums — no row-by-row Python loops.
     """
-    df = df.sort_values("TX_DATETIME").reset_index(drop=True)
+    df = df.sort_values(["CUSTOMER_ID", "TX_DATETIME"]).copy()
+    df["_orig_idx"] = np.arange(len(df))
 
     for w in windows_minutes:
         window_label = f"{w}min" if w < 1440 else "24h"
         nb_col  = f"VELOCITY_NB_TX_{window_label}"
         sum_col = f"VELOCITY_SUM_AMOUNT_{window_label}"
 
-        df[nb_col]  = 0
-        df[sum_col] = 0.0
+        nb_out  = np.zeros(len(df), dtype=np.int64)
+        sum_out = np.zeros(len(df), dtype=np.float64)
+        w_ns    = np.int64(w) * 60 * 10**9   # window in nanoseconds (timedelta64 unit)
 
-    tx_by_customer = {}
-    for idx, row in df.iterrows():
-        cid = row["CUSTOMER_ID"]
-        t   = row["TX_DATETIME"]
+        for _, grp in df.groupby("CUSTOMER_ID", sort=False):
+            idx     = grp["_orig_idx"].values
+            times   = grp["TX_DATETIME"].values.astype(np.int64)   # ns since epoch
+            amounts = grp["TX_AMOUNT"].values
+            n       = len(times)
 
-        if cid not in tx_by_customer:
-            tx_by_customer[cid] = []
+            if n == 0:
+                continue
 
-        for w in windows_minutes:
-            window_label = f"{w}min" if w < 1440 else "24h"
-            nb_col  = f"VELOCITY_NB_TX_{window_label}"
-            sum_col = f"VELOCITY_SUM_AMOUNT_{window_label}"
+            # Prefix sum of amounts (len = n+1; prefix_sum[0]=0, prefix_sum[i]=sum(amounts[:i]))
+            prefix_sum = np.empty(n + 1, dtype=np.float64)
+            prefix_sum[0] = 0.0
+            np.cumsum(amounts, out=prefix_sum[1:])
 
-            cutoff = t - pd.Timedelta(minutes=w)
-            history = [
-                (ht, ha) for (ht, ha) in tx_by_customer[cid]
-                if ht >= cutoff   # strictly historical (before current insert)
-            ]
-            df.at[idx, nb_col]  = len(history)
-            df.at[idx, sum_col] = sum(ha for _, ha in history)
+            # For each transaction i, find leftmost j where times[j] >= times[i] - w_ns
+            # Transactions in window = [j, i)  (i excluded = no self-inclusion)
+            cutoffs = times - w_ns
+            j_arr   = np.searchsorted(times, cutoffs, side="left")
 
-        # Append AFTER processing (no leakage)
-        tx_by_customer[cid].append((t, row["TX_AMOUNT"]))
+            # nb_in_window[i] = i - j_arr[i]  (count of transactions in [j, i))
+            i_arr        = np.arange(n)
+            nb_in_window = i_arr - j_arr
+            nb_in_window = np.maximum(0, nb_in_window)
 
-        # Prune buffer to last 24h to save memory
-        cutoff_24h = t - pd.Timedelta(minutes=1440)
-        tx_by_customer[cid] = [
-            (ht, ha) for (ht, ha) in tx_by_customer[cid] if ht >= cutoff_24h
-        ]
+            # sum_in_window[i] = prefix_sum[i] - prefix_sum[j_arr[i]]
+            sum_in_window = prefix_sum[i_arr] - prefix_sum[j_arr]
+            sum_in_window = np.maximum(0.0, sum_in_window)
 
+            nb_out[idx]  = nb_in_window
+            sum_out[idx] = sum_in_window
+
+        df[nb_col]  = nb_out
+        df[sum_col] = sum_out
+
+    df = df.sort_values("TX_DATETIME").drop(columns=["_orig_idx"]).reset_index(drop=True)
     log.debug("Velocity features added.")
     return df
 

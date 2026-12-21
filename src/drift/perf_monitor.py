@@ -11,6 +11,7 @@ Architecture role: Second drift signal — confirms genuine concept drift
 once labels provide evidence of model error-rate changes.
 """
 
+import math
 import numpy as np
 from dataclasses import dataclass, field
 from typing import Optional
@@ -20,6 +21,132 @@ from src.utils.logger import get_logger
 from src.utils.config import load_config
 
 log = get_logger("drift.perf_monitor")
+
+
+class _PurePythonADWIN:
+    """
+    Pure-Python Bifet & Gavalda (2007) ADWIN2 detector fallback.
+    Used only when river.drift.ADWIN cannot be imported (e.g., native DLL blocked).
+    Exposes the same interface: update(val), estimation, drift_detected, width.
+    """
+
+    def __init__(
+        self,
+        delta: float = 0.002,
+        clock: int = 32,
+        max_buckets: int = 5,
+        min_window_length: int = 5,
+        grace_period: int = 10,
+    ):
+        self.delta = delta
+        self.clock = clock
+        self.max_buckets = max_buckets
+        self.min_window_length = min_window_length
+        self.grace_period = grace_period
+
+        self._buckets: list[list[tuple[float, float]]] = [[]]
+        self._total = 0.0
+        self._variance = 0.0
+        self._width = 0
+        self._mintime = 0
+        self.drift_detected = False
+
+    @property
+    def estimation(self) -> float:
+        return self._total / self._width if self._width > 0 else 0.0
+
+    @property
+    def width(self) -> int:
+        return self._width
+
+    def _insert_bucket(self, value: float) -> None:
+        # New level-0 bucket of size 1
+        self._buckets[0].insert(0, (value, 0.0))
+        if self._width > 0:
+            inc_var = (
+                (self._width / (self._width + 1.0))
+                * ((value - self._total / self._width) ** 2)
+            )
+            self._variance += inc_var
+        self._total += value
+        self._width += 1
+
+        # Compress buckets
+        for lvl in range(len(self._buckets)):
+            if len(self._buckets[lvl]) > self.max_buckets:
+                if lvl + 1 >= len(self._buckets):
+                    self._buckets.append([])
+                b1 = self._buckets[lvl].pop()
+                b2 = self._buckets[lvl].pop()
+                n1 = 1 << lvl
+                u1 = b1[0] / n1
+                u2 = b2[0] / n1
+                merged_sum = b1[0] + b2[0]
+                merged_var = b1[1] + b2[1] + n1 * 0.5 * ((u1 - u2) ** 2)
+                self._buckets[lvl + 1].insert(0, (merged_sum, merged_var))
+            else:
+                break
+
+    def _delete_tail(self) -> int:
+        # Remove oldest bucket at highest non-empty level
+        for lvl in range(len(self._buckets) - 1, -1, -1):
+            if self._buckets[lvl]:
+                b_sum, b_var = self._buckets[lvl].pop()
+                n = 1 << lvl
+                self._width -= n
+                self._total -= b_sum
+                if self._width > 0:
+                    u_old = b_sum / n
+                    u_rem = self._total / self._width
+                    self._variance -= b_var + (n * self._width / (n + self._width)) * ((u_old - u_rem) ** 2)
+                    if self._variance < 0.0:
+                        self._variance = 0.0
+                else:
+                    self._variance = 0.0
+                if not self._buckets[-1] and len(self._buckets) > 1:
+                    self._buckets.pop()
+                return n
+        return 0
+
+    def update(self, value: float) -> None:
+        self._mintime += 1
+        self._insert_bucket(float(value))
+        self.drift_detected = False
+
+        if self._mintime % self.clock != 0 or self._width <= self.grace_period:
+            return
+
+        reduce_width = True
+        while reduce_width:
+            reduce_width = False
+            n0 = 0
+            n1 = self._width
+            u0 = 0.0
+            u1 = self._total
+            # Scan from oldest bucket (highest level, tail) toward newest
+            for lvl in range(len(self._buckets) - 1, -1, -1):
+                if not self._buckets[lvl]:
+                    continue
+                n_b = 1 << lvl
+                for b_sum, _ in reversed(self._buckets[lvl]):
+                    n0 += n_b
+                    n1 -= n_b
+                    u0 += b_sum
+                    u1 -= b_sum
+                    if n0 >= self.min_window_length and n1 >= self.min_window_length:
+                        mu0 = u0 / n0
+                        mu1 = u1 / n1
+                        m = 1.0 / n0 + 1.0 / n1
+                        d_prime = math.log(2.0 * math.log(max(self._width, 2)) / self.delta)
+                        var_w = self._variance / self._width if self._width > 0 else 0.0
+                        eps = math.sqrt(2.0 * m * var_w * d_prime) + (2.0 / 3.0) * m * d_prime
+                        if abs(mu0 - mu1) > eps:
+                            self.drift_detected = True
+                            self._delete_tail()
+                            reduce_width = True
+                            break
+                if reduce_width:
+                    break
 
 
 @dataclass
@@ -61,8 +188,11 @@ class ADWINMonitor:
             self._adwin = ADWIN(delta=self.delta)
             log.debug(f"ADWIN initialized with delta={self.delta}")
         except ImportError:
-            log.error("River not installed. ADWIN unavailable.")
-            self._adwin = None
+            log.warning(
+                "river.drift.ADWIN unavailable (DLL blocked or missing); "
+                "using pure-Python ADWIN2 fallback."
+            )
+            self._adwin = _PurePythonADWIN(delta=self.delta)
 
     def update(self, error: int) -> bool:
         """
@@ -93,7 +223,9 @@ class ADWINMonitor:
 
     def reset(self) -> None:
         self._init_adwin()
-        self.detected = False
+        self.detected     = False
+        self.n_samples    = 0
+        self.current_mean = 0.0
 
 
 class PageHinkleyMonitor:
@@ -175,6 +307,7 @@ class PerformanceDriftMonitor:
         )
 
         self._error_buffer: deque = deque(maxlen=500)  # Rolling error rate buffer
+        self._error_sum: int = 0
         self.n_processed = 0
         self.history: list[PerfDriftResult] = []
 
@@ -194,16 +327,19 @@ class PerformanceDriftMonitor:
         adwin_detected = self.adwin.update(error)
         ph_detected    = self.ph.update(float(error))
 
+        if len(self._error_buffer) == 500:
+            self._error_sum -= self._error_buffer[0]
         self._error_buffer.append(error)
+        self._error_sum += error
         self.n_processed += 1
 
-        current_error_rate = np.mean(self._error_buffer) if self._error_buffer else 0.0
+        buf_len = len(self._error_buffer)
+        current_error_rate = self._error_sum / buf_len if buf_len else 0.0
 
-        # Error trend: compare recent 50 vs previous 50
-        if len(self._error_buffer) >= 100:
-            recent   = list(self._error_buffer)[-50:]
-            previous = list(self._error_buffer)[-100:-50]
-            error_trend = float(np.mean(recent) - np.mean(previous))
+        # Error trend: compare recent 50 vs previous 50 (only slice when needed)
+        if buf_len >= 100:
+            buf_list = list(self._error_buffer)
+            error_trend = (sum(buf_list[-50:]) - sum(buf_list[-100:-50])) / 50.0
         else:
             error_trend = 0.0
 

@@ -247,7 +247,7 @@ def generate_dataset(
         txs = generate_transactions_for_customer(customer, dt_start, nb_days, random_state)
         all_transactions.append(txs)
 
-    df = pd.concat(all_transactions, ignore_index=True)
+    df = pd.concat([t for t in all_transactions if len(t) > 0], ignore_index=True)
     df = df.sort_values("TX_DATETIME").reset_index(drop=True)
     df["TRANSACTION_ID"] = range(len(df))
 
@@ -301,8 +301,9 @@ def inject_abrupt_drift(
     drift_start_time = start + timedelta(days=drift_day)
     post_drift_mask  = df["TX_DATETIME"] >= drift_start_time
 
-    # Mark drift ground-truth
-    df["TX_DRIFT_INJECTED"] = 0
+    # Mark drift ground-truth (preserve prior marks when stacking recurring events)
+    if "TX_DRIFT_INJECTED" not in df.columns:
+        df["TX_DRIFT_INJECTED"] = 0
     df.loc[post_drift_mask, "TX_DRIFT_INJECTED"] = 1
 
     # Increase fraud: label more small transactions as fraud after drift
@@ -313,11 +314,20 @@ def inject_abrupt_drift(
         new_fraud_idx = rng.choice(post_legit.index, n_new_fraud, replace=False)
         df.loc[new_fraud_idx, "TX_FRAUD"] = 1
         df.loc[new_fraud_idx, "TX_FRAUD_SCENARIO"] = 4  # new scenario
+    else:
+        n_new_fraud = 0
 
-    log.info(
-        f"Abrupt drift injected at day {drift_day}: "
-        f"{n_new_fraud:,} new fraud transactions added"
-    )
+    n_post_rows = int(post_drift_mask.sum())
+    if n_post_rows == 0 or n_new_fraud == 0:
+        log.warning(
+            f"Abrupt drift at day {drift_day} affected {n_post_rows:,} rows "
+            f"and added {n_new_fraud:,} new fraud transactions (check drift_day vs nb_days)."
+        )
+    else:
+        log.info(
+            f"Abrupt drift injected at day {drift_day}: "
+            f"{n_new_fraud:,} new fraud transactions added across {n_post_rows:,} post-drift rows"
+        )
     return df
 
 
@@ -363,6 +373,58 @@ def inject_gradual_drift(
     log.info(
         f"Gradual drift injected days {drift_start_day}–{drift_end_day}: "
         f"{n_total_added:,} new fraud transactions"
+    )
+    return df
+
+
+def inject_concept_drift(
+    df: pd.DataFrame,
+    drift_day: int = 70,
+    fraud_terminal_frac: float = 0.12,
+    amount_multiplier: float = 2.2,
+    amount_floor: float = 40.0,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """
+    Inject a learnable post-drift regime shift for Experiment E7.
+
+    After `drift_day`, a deterministic set of previously benign terminals becomes
+    compromised: their post-drift transactions shift upward in amount and satisfy
+    a clear behavioral rule (`TX_AMOUNT >= amount_floor`), creating both genuine
+    feature/prediction/performance drift AND a learnable target concept for an
+    adapted challenger trained strictly on confirmed post-drift historical data.
+    """
+    rng   = np.random.RandomState(random_state + 777)
+    df    = df.copy()
+    start = df["TX_DATETIME"].min()
+
+    drift_start_time = start + timedelta(days=drift_day)
+    post_drift_mask  = df["TX_DATETIME"] >= drift_start_time
+
+    if "TX_DRIFT_INJECTED" not in df.columns:
+        df["TX_DRIFT_INJECTED"] = 0
+    df.loc[post_drift_mask, "TX_DRIFT_INJECTED"] = 1
+
+    # Select terminals that had zero pre-drift fraud to represent a fresh compromised ring
+    pre_fraud_terms = set(df.loc[(~post_drift_mask) & (df["TX_FRAUD"] == 1), "TERMINAL_ID"].unique())
+    all_terms = np.array([t for t in df["TERMINAL_ID"].unique() if t not in pre_fraud_terms])
+    if len(all_terms) == 0:
+        all_terms = df["TERMINAL_ID"].unique()
+    n_target = max(1, int(len(all_terms) * fraud_terminal_frac))
+    target_terminals = rng.choice(all_terms, size=min(n_target, len(all_terms)), replace=False)
+
+    comp_mask = post_drift_mask & df["TERMINAL_ID"].isin(target_terminals)
+    # Shift feature distribution P(X) and label conditional P(Y|X) cleanly
+    df.loc[comp_mask, "TX_AMOUNT"] = np.round(df.loc[comp_mask, "TX_AMOUNT"] * amount_multiplier, 2)
+    attack_mask = comp_mask & (df["TX_AMOUNT"] >= amount_floor) & (df["TX_FRAUD"] == 0)
+    n_new_fraud = int(attack_mask.sum())
+    df.loc[attack_mask, "TX_FRAUD"] = 1
+    df.loc[attack_mask, "TX_FRAUD_SCENARIO"] = 6
+
+    log.info(
+        f"Concept drift injected at day {drift_day}: "
+        f"{n_new_fraud:,} new learnable fraud transactions across {len(target_terminals):,} terminals "
+        f"({int(post_drift_mask.sum()):,} post-drift rows)"
     )
     return df
 

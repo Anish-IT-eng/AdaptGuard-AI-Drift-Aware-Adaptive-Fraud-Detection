@@ -12,10 +12,11 @@ the configured delay has elapsed.
 Experiment conditions: 0 / 1 / 3 / 7 day delays.
 """
 
+import heapq
 import pandas as pd
 from collections import deque
 from dataclasses import dataclass
-from typing import Optional, Iterator
+from typing import Optional, Iterator, Any
 from datetime import timedelta
 
 from src.utils.logger import get_logger
@@ -35,7 +36,7 @@ class PendingLabel:
     y_true:          int              # Ground-truth (held until release)
     y_pred:          int              # Prediction made at transaction time
     y_prob:          float            # Fraud probability
-    features:        pd.Series        # Feature vector at prediction time
+    features:        Any              # Feature vector at prediction time (Series or ndarray)
 
 
 class DelayedLabelBuffer:
@@ -62,7 +63,8 @@ class DelayedLabelBuffer:
                         0 = labels available immediately (oracle condition).
         """
         self.delay_days    = delay_days
-        self._buffer: deque = deque()
+        self._heap: list[tuple[pd.Timestamp, int, PendingLabel]] = []
+        self._seq          = 0
         self._total_stored  = 0
         self._total_released = 0
 
@@ -75,7 +77,7 @@ class DelayedLabelBuffer:
         y_true:         int,
         y_pred:         int,
         y_prob:         float,
-        features:       pd.Series,
+        features:       Any,
     ) -> None:
         """
         Store a new prediction-label pair in the buffer.
@@ -94,44 +96,35 @@ class DelayedLabelBuffer:
             y_prob         = y_prob,
             features       = features,
         )
-        self._buffer.append(entry)
+        heapq.heappush(self._heap, (release_time, self._seq, entry))
+        self._seq += 1
         self._total_stored += 1
 
     def release(self, current_time: pd.Timestamp) -> list[PendingLabel]:
         """
         Release all labels whose release_time <= current_time.
 
-        Args:
-            current_time: The current simulation time.
-
-        Returns:
-            List of PendingLabel objects now ready for:
-            - Performance drift detection (ADWIN/PH updates)
-            - Online learning updates
-            - Metric calculation
+        Uses a min-heap keyed by (release_time, insertion_seq) for O(k log B)
+        release instead of scanning the full buffer on every transaction.
         """
-        released = []
-        remaining = deque()
+        released: list[PendingLabel] = []
+        heap = self._heap
 
-        for entry in self._buffer:
-            if entry.release_time <= current_time:
-                released.append(entry)
-                self._total_released += 1
-            else:
-                remaining.append(entry)
+        while heap and heap[0][0] <= current_time:
+            _, _, entry = heapq.heappop(heap)
+            released.append(entry)
+            self._total_released += 1
 
-        self._buffer = remaining
-
-        if released:
+        if released and log.isEnabledFor(10):
             log.debug(
                 f"[LabelBuffer] Released {len(released)} labels at {current_time} | "
-                f"Buffer remaining: {len(self._buffer)}"
+                f"Buffer remaining: {len(heap)}"
             )
 
         return released
 
     def peek_buffer_size(self) -> int:
-        return len(self._buffer)
+        return len(self._heap)
 
     @property
     def total_stored(self) -> int:
@@ -146,5 +139,5 @@ class DelayedLabelBuffer:
             "delay_days":      self.delay_days,
             "total_stored":    self._total_stored,
             "total_released":  self._total_released,
-            "pending_count":   len(self._buffer),
+            "pending_count":   len(self._heap),
         }

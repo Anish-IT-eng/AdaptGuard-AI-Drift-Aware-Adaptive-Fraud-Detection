@@ -43,6 +43,10 @@ class StreamResult:
     rolling_history:    list = field(default_factory=list)   # PR-AUC over time
     drift_events:       list = field(default_factory=list)
     label_delay_days:   int = 3
+    # Phase D: structured timeline data (None for non-adaptive models)
+    timeline_data:      Optional[dict] = None
+    # Phase E: data quality summary
+    quality_summary:    Optional[dict] = None
 
 
 class PrequentialEvaluator:
@@ -135,22 +139,45 @@ class PrequentialEvaluator:
             f"n_tx={len(df):,}"
         )
 
-        for i, (idx, row) in enumerate(df.iterrows()):
-            X_row = pd.DataFrame([row[feature_cols]])
-            y_true = int(row["TX_FRAUD"])
-            tx_dt  = row["TX_DATETIME"]
+        # Pre-compute column positions for fast access
+        feat_idx  = [df.columns.get_loc(c) for c in feature_cols]
+        fraud_idx = df.columns.get_loc("TX_FRAUD")
+        dt_idx    = df.columns.get_loc("TX_DATETIME")
+        tid_col   = "TRANSACTION_ID" if "TRANSACTION_ID" in df.columns else None
+        tid_idx   = df.columns.get_loc(tid_col) if tid_col else None
+
+        # Convert to numpy for fast column slicing
+        arr = df.values
+
+        # Pre-allocate a single-row DataFrame that is reused each iteration
+        # (avoids creating a new DataFrame object per row — ~100x faster)
+        X_row = pd.DataFrame(
+            np.zeros((1, len(feature_cols)), dtype=np.float64),
+            columns=feature_cols,
+        )
+        feat_arr = X_row.values  # shared buffer; mutated in-place
+
+        for i in range(len(df)):
+            row_vals  = arr[i]
+            feat_vals = row_vals[feat_idx]
+            y_true    = int(row_vals[fraud_idx])
+            tx_dt     = row_vals[dt_idx]
+            tx_id     = int(row_vals[tid_idx]) if tid_idx is not None else i
+
+            # Update shared buffer in-place — no new DataFrame created
+            feat_arr[0] = feat_vals
 
             # Step 1: PREDICT (before label is known)
             y_pred, y_prob = self.predict_one(X_row)
 
             # Step 2: Store in delayed-label buffer
             label_buffer.store(
-                transaction_id = int(row.get("TRANSACTION_ID", i)),
+                transaction_id = tx_id,
                 tx_datetime    = tx_dt,
                 y_true         = y_true,
                 y_pred         = y_pred,
                 y_prob         = y_prob,
-                features       = row[feature_cols],
+                features       = pd.Series(feat_vals, index=feature_cols),
             )
 
             # Step 3: Release labels whose delay has elapsed

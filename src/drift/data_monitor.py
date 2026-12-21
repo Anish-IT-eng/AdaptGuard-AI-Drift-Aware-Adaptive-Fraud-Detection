@@ -69,8 +69,19 @@ class PSIMonitor:
                 values = df[col].dropna().values
                 if len(values) == 0:
                     continue
-                bins = np.nanpercentile(values, np.linspace(0, 100, self.n_bins + 1))
-                bins = np.unique(bins)
+                uniq = np.unique(values)
+                if len(uniq) <= self.n_bins and np.all(np.isfinite(uniq)) and np.all(uniq == np.floor(uniq)):
+                    # Exact unit-centered bin edges so discrete integer categories (e.g. weekday 5 vs 6) stay separated
+                    if len(uniq) == 1:
+                        bins = np.array([uniq[0] - 0.5, uniq[0] + 0.5])
+                    else:
+                        mids = 0.5 * (uniq[:-1] + uniq[1:])
+                        bins = np.concatenate([[uniq[0] - 0.5], mids, [uniq[-1] + 0.5]])
+                else:
+                    bins = np.nanpercentile(values, np.linspace(0, 100, self.n_bins + 1))
+                    bins = np.unique(bins)
+                    if len(bins) < 2:
+                        bins = np.array([values.min() - 0.5, values.max() + 0.5])
                 hist, _ = np.histogram(values, bins=bins)
                 hist = np.where(hist < self.min_bucket_size, self.min_bucket_size, hist)
                 self._reference[col] = (bins, hist / hist.sum())
@@ -273,10 +284,11 @@ class DataDriftMonitor:
             or (mmd_score is not None and mmd_score > 0.05)
         )
 
+        mmd_str = f"{mmd_score:.4f}" if mmd_score is not None else "N/A"
         summary = (
             f"PSI max={max_psi:.4f} ({n_features_alert} features alert) | "
             f"KS drifted={n_ks_drifted}/{len(ks_scores)} | "
-            f"MMD={mmd_score:.4f if mmd_score else 'N/A'}"
+            f"MMD={mmd_str}"
         )
 
         result = DataDriftResult(
