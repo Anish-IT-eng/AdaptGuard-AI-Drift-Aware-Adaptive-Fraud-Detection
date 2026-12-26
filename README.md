@@ -1,7 +1,7 @@
 # AdaptGuard AI — Drift-Aware Adaptive Fraud Detection
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B%20(Verified%203.13.5)-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/Pytest-566%20Passed-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/Pytest-566%20passed%2C%201%20skipped-brightgreen.svg)](#testing)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688.svg)](#api-documentation)
 [![Streamlit](https://img.shields.io/badge/Dashboard-Streamlit-FF4B4B.svg)](#screenshots--architecture-figures)
 [![MLflow](https://img.shields.io/badge/Tracking-MLflow-0194E2.svg)](#exact-execution-commands)
@@ -335,6 +335,8 @@ Interactive OpenAPI/Swagger docs are available at `http://127.0.0.1:8000/docs` w
 ---
 
 ## Testing
+
+Benchmark result files (`results/`) are not committed. On a fresh clone, the test that loads them is skipped, and the reported experiment metrics cannot be checked without rerunning the experiments.
 
 Run the full test suite using `python -m pytest` (recommended on Windows Application Control environments):
 
