@@ -374,6 +374,7 @@ python -m pytest tests/ -v --tb=short
 
 ## Author & License
 
-- **Author:** [Anish-IT-eng](https://github.com/Anish-IT-eng)
-- **Repository:** [AdaptGuard-AI-Drift-Aware-Adaptive-Fraud-Detection](https://github.com/Anish-IT-eng/AdaptGuard-AI-Drift-Aware-Adaptive-Fraud-Detection)
+- **Author:** Anish Nadendla
+- **Profiles:** [GitHub](https://github.com/Anish-IT-eng) · [LinkedIn](https://linkedin.com/in/anishnadendla/)
+- **Repository:** [AdaptGuard AI](https://github.com/Anish-IT-eng/AdaptGuard-AI-Drift-Aware-Adaptive-Fraud-Detection)
 - **License:** No `LICENSE` file is currently included in this repository. All rights reserved by the author unless a license is added.
