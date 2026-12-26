@@ -176,7 +176,7 @@ AdaptGuard-AI/
 
 ```bash
 git clone https://github.com/Anish-IT-eng/AdaptGuard-AI-Drift-Aware-Adaptive-Fraud-Detection.git
-cd AdaptGuard-AI-Drift-Aware-Fraud-Detection
+cd AdaptGuard-AI-Drift-Aware-Adaptive-Fraud-Detection
 ```
 
 ### 2. Create Virtual Environment & Install Dependencies
